@@ -1,3 +1,5 @@
+[English](README.md) | [Українська](README.uk.md) | [Español](README.es.md) | [Français](README.fr.md)
+
 # odsync
 
 Paste a OneDrive / SharePoint folder URL, pick a local directory, keep it in sync.
