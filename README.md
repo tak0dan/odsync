@@ -1,7 +1,7 @@
 # odsync
 
 Paste a OneDrive / SharePoint folder URL, pick a local directory, keep it in sync.
-CLI, terminal UI and window, several folders at once. One Python file. Linux.
+CLI, terminal UI and window. Each URL can feed several local directories and has its own hourly service. One Python file. Linux.
 
 ## Install
 
@@ -19,11 +19,13 @@ Needs Python 3.11+. The window needs PyQt6; CLI and TUI need nothing else.
 ## Use
 
     odsync login                  # sign in with your browser
-    odsync add URL DIRECTORY      # URL = what the browser address bar shows
+    odsync add URL DIR [DIR...]   # URL = what the browser address bar shows
+    odsync dirs N DIR [DIR...]    # replace the directories of entry N
+    odsync enable N|all           # hourly service (systemd user timer), one per URL
+    odsync disable N|all
     odsync sync                   # everything, in parallel (or: odsync sync 1 3)
     odsync sync --dry-run
     odsync list | remove N | status
-    odsync timer on|off|status    # hourly, via a systemd user timer
     odsync tui
     odsync gui
 
@@ -37,6 +39,14 @@ and paste it into odsync.
 - It never deletes local files, including ones removed online.
 - A file you edited stays. If it also changed online, the new version is saved
   next to it as `name.remote.ext`.
+
+## Folders you cannot write to
+
+When you add a directory outside your reach (say `/srv/share/docs`), odsync asks
+for permission once, with whatever this machine has: polkit (`pkexec`, `run0`),
+`sudo` or `doas` in the terminal, or a terminal window opened for the `sudo`
+prompt. It only creates the directory or adds an ACL for your user; syncing never
+runs as root.
 
 ## Sign-in and storage
 

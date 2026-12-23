@@ -1,13 +1,13 @@
 # Maintainer: tak0dan
 pkgname=odsync
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Sync OneDrive and SharePoint folders into local directories by URL (CLI, TUI, GUI)"
 arch=('any')
 url="https://github.com/tak0dan/odsync"
 license=('MIT')
-depends=('python>=3.11' 'python-pyqt6')
-optdepends=('onedrive-abraunegg: reuse its existing sign-in' 'qt6-wayland: native Wayland window')
+depends=('python>=3.11' 'python-pyqt6' 'acl')
+optdepends=('polkit: graphical password prompt' 'sudo: terminal password prompt' 'onedrive-abraunegg: reuse its existing sign-in' 'qt6-wayland: native Wayland window')
 makedepends=('git')
 source=("$pkgname::git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')

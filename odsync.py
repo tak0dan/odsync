@@ -11,6 +11,9 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -30,6 +33,9 @@ STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "odsync"
 CLIENT_ID = "d50ca740-c83f-4d1b-b616-12c519384f0c"  # the abraunegg `onedrive` client
 GRAPH = "https://graph.microsoft.com/v1.0"
 UNITS = CONFIG / "systemd/user"
+
+
+GUI = False  # set by gui(): prefer graphical password prompts
 
 
 class Error(Exception):
@@ -70,8 +76,10 @@ SCOPE = "Files.Read Files.Read.All Sites.Read.All offline_access"
 
 def store_token(name, token):
     STATE.mkdir(parents=True, exist_ok=True)
-    with open(os.open(STATE / f"token-{name}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    tmp = STATE / f".token-{name}.{os.getpid()}-{threading.get_ident()}"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         f.write(token)
+    tmp.replace(STATE / f"token-{name}")
 
 
 def token_request(**fields):
@@ -278,82 +286,187 @@ def apply(rel, item, dest, state, dry=False):
     return result
 
 
+def state_path(url, directory):
+    return STATE / f"{hashlib.sha256(f'{url}\0{directory}'.encode()).hexdigest()[:16]}.json"
+
+
+@contextlib.contextmanager
+def lock(entry_id):
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / f"{entry_id}.lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Error("a sync of this folder is already running") from None
+        yield
+
+
 def sync_pair(pair, dry=False, log=print):
+    """One URL into each of its directories."""
     name = pair["name"]
     try:
-        token, root = resolve(pair["url"])
-        dest = Path(pair["dir"])
-        if not dry:
-            dest.mkdir(parents=True, exist_ok=True)
-        key = hashlib.sha256(f"{pair['url']}\0{pair['dir']}".encode()).hexdigest()[:16]
-        state_file = STATE / f"{key}.json"
-        state = load(state_file, {})
-        count = {"new": 0, "updated": 0, "conflict": 0, "failed": 0}
-        try:
-            for rel, item in walk(token, root["parentReference"]["driveId"], root["id"]):
+        with lock(pair["id"]):
+            token, root = resolve(pair["url"])
+            files = list(walk(token, root["parentReference"]["driveId"], root["id"]))
+            ok = True
+            for directory in pair["dirs"]:
                 try:
-                    result = apply(rel, item, dest, state, dry)
-                except (Error, OSError, KeyError) as e:
-                    count["failed"] += 1
-                    log(f"[{name}] FAILED {rel}: {e}")
-                    continue
-                if result:
-                    count[result] += 1
-                    log(f"[{name}] {result}: {rel}")
-        finally:
-            if not dry:
-                save(state_file, state)  # keep progress if interrupted
-        log(f"[{name}] {'dry run, ' if dry else ''}" + ", ".join(f"{v} {k}" for k, v in count.items()))
-        return not count["failed"]
+                    ok &= sync_dir(pair, files, directory, dry, log)
+                except (Error, OSError) as e:
+                    log(f"[{name}] ERROR {directory}: {e}")
+                    ok = False
+            return ok
     except (Error, OSError) as e:
         log(f"[{name}] ERROR: {e}")
         return False
 
 
-@contextlib.contextmanager
-def lock():
-    STATE.mkdir(parents=True, exist_ok=True)
-    with open(STATE / "lock", "w") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Error("another sync is already running") from None
-        yield
+def sync_dir(pair, files, directory, dry, log):
+    name, dest = pair["name"], Path(directory)
+    if not dry:
+        dest.mkdir(parents=True, exist_ok=True)
+    state_file = state_path(pair["url"], directory)
+    state = load(state_file, {})
+    count = {"new": 0, "updated": 0, "conflict": 0, "failed": 0}
+    try:
+        for rel, item in files:
+            try:
+                result = apply(rel, item, dest, state, dry)
+            except (Error, OSError, KeyError) as e:
+                count["failed"] += 1
+                log(f"[{name}] FAILED {dest / rel}: {e}")
+                continue
+            if result:
+                count[result] += 1
+                log(f"[{name}] {result}: {dest / rel}")
+    finally:
+        if not dry:
+            save(state_file, state)  # keep progress if interrupted
+    log(f"[{name}] {directory}: {'dry run, ' if dry else ''}" + ", ".join(f"{v} {k}" for k, v in count.items()))
+    return not count["failed"]
 
 
 def sync(pairs, dry=False, log=print):
-    """Sync several pairs in parallel. True if all succeeded."""
+    """Sync several entries in parallel. True if all succeeded."""
     if not pairs:
         log("nothing to sync")
         return True
-    try:
-        with lock(), ThreadPoolExecutor(4) as pool:
-            return all(list(pool.map(lambda p: sync_pair(p, dry, log), pairs)))
-    except Error as e:
-        log(str(e))
-        return False
+    with ThreadPoolExecutor(4) as pool:
+        return all(list(pool.map(lambda p: sync_pair(p, dry, log), pairs)))
 
 
-# --- pairs and timer -------------------------------------------------------
+# --- write access ----------------------------------------------------------
 
-def add(url, directory):
-    if not str(directory).strip():
+def writable(path):
+    """Can we create files at path (or create path itself)?"""
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p.is_dir() and os.access(p, os.W_OK | os.X_OK)
+
+
+def elevators(cmd):
+    """Ways available right now to run cmd as root, best first."""
+    if os.geteuid() == 0:
+        return [cmd]
+    graphical = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    tty = sys.stdin is not None and sys.stdin.isatty()
+    polkit = [[t, *cmd] for t in ("pkexec", "run0") if graphical and shutil.which(t)]
+    term = [[t, *cmd] for t in ("sudo", "doas") if tty and shutil.which(t)]
+    out = polkit + term if GUI or not tty else term + polkit
+    if graphical and shutil.which("sudo"):
+        if os.environ.get("SUDO_ASKPASS"):
+            out.append(["sudo", "-A", *cmd])
+        # last resort: a terminal window that shows the sudo prompt
+        for t, flag in ((os.environ.get("TERMINAL"), "-e"), ("xdg-terminal-exec", None), ("kitty", None),
+                        ("foot", None), ("alacritty", "-e"), ("konsole", "-e"), ("gnome-terminal", "--"),
+                        ("xterm", "-e")):
+            if t and shutil.which(t):
+                flags = {"konsole": ["--nofork", "-e"], "gnome-terminal": ["--wait", "--"]}.get(t, [flag] if flag else [])
+                out.append([t, *flags, "sh", "-c", f"sudo {shlex.join(cmd)} || {{ echo failed; sleep 5; }}"])
+                break
+    return out
+
+
+def ensure_writable(directory):
+    """Ask for root once to hand the user write access; syncing itself never runs as root."""
+    if writable(directory):
+        return
+    path = Path(directory)
+    if len(path.parts) <= 2:
+        raise Error(f"{directory} is a system directory; pick a folder inside it")
+    uid = str(os.getuid())
+    if not path.exists():
+        cmd = ["install", "-d", "-o", uid, "-g", str(os.getgid()), str(path)]
+    elif path.is_dir():
+        cmd = ["setfacl", "-R", "-P", "-m", f"u:{uid}:rwX,d:u:{uid}:rwX", str(path)]
+    else:
+        raise Error(f"{directory} is not a directory")
+    print(f"{directory} is not writable by you, asking for permission: {shlex.join(cmd)}", file=sys.stderr)
+    for attempt in elevators(cmd):
+        code = subprocess.run(attempt).returncode
+        if writable(directory):
+            return
+        if code == 126 and attempt[0] == "pkexec":
+            break  # the user dismissed the dialog: do not nag with another prompt
+    raise Error(f"no write access to {directory}. Run as root: {shlex.join(cmd)}")
+
+
+# --- entries and their services --------------------------------------------
+
+def clean_dirs(dirs):
+    out = [str(Path(d.strip()).expanduser().resolve()) for d in dirs if d.strip()]
+    if not out:
         raise Error("directory is empty")
-    path = str(Path(directory).expanduser().resolve())
+    return list(dict.fromkeys(out))
+
+
+def check_free(pairs, dirs, owner=None):
+    for p in pairs:
+        if p is not owner and (taken := set(p["dirs"]) & set(dirs)):
+            raise Error(f"{taken.pop()} already belongs to '{p['name']}'")
+
+
+def add(url, dirs):
+    """New entry, or more directories for the entry that already has this URL."""
+    dirs = clean_dirs(dirs)
     pairs = load(PAIRS, [])
-    if any(p["dir"] == path for p in pairs):
-        raise Error(f"{path} is already a sync target")
-    name = resolve(url)[1]["name"]
-    pairs.append({"name": name, "url": url.strip(), "dir": path})
+    entry = next((p for p in pairs if canonical(p["url"]) == canonical(url)), None)
+    check_free(pairs, dirs, entry)
+    name = entry["name"] if entry else resolve(url)[1]["name"]  # fail on a bad URL before any password prompt
+    for d in dirs:
+        ensure_writable(d)
+    if entry:
+        entry["dirs"] = list(dict.fromkeys(entry["dirs"] + dirs))
+    else:
+        entry = {"id": secrets.token_hex(4), "name": name, "url": url.strip(), "dirs": dirs}
+        pairs.append(entry)
     save(PAIRS, pairs)
-    return name
+    return entry["name"]
+
+
+def entry_at(pairs, index):
+    if not 0 <= index < len(pairs):
+        raise Error("no such entry, see `odsync list`")
+    return pairs[index]
+
+
+def set_dirs(index, dirs):
+    pairs = load(PAIRS, [])
+    entry, dirs = entry_at(pairs, index), clean_dirs(dirs)
+    check_free(pairs, dirs, entry)
+    for d in dirs:
+        ensure_writable(d)
+    entry["dirs"] = dirs
+    save(PAIRS, pairs)
 
 
 def remove(index):
     pairs = load(PAIRS, [])
-    if not 0 <= index < len(pairs):
-        raise Error("no such entry")
-    gone = pairs.pop(index)
+    gone = entry_at(pairs, index)
+    if service_state(gone) != "off":
+        service(gone, False)
+    pairs.pop(index)
     save(PAIRS, pairs)
     return gone
 
@@ -362,28 +475,36 @@ def systemctl(*args):
     return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
 
 
-def timer_on():
-    return systemctl("is-enabled", "odsync.timer").returncode == 0
+def write_units():
+    UNITS.mkdir(parents=True, exist_ok=True)
+    script = Path(__file__).resolve()
+    (UNITS / "odsync@.service").write_text(
+        "[Unit]\nDescription=odsync: sync entry %i\n\n[Service]\nType=oneshot\n"
+        f'ExecStart="{sys.executable}" "{script}" sync --id %i\nTimeoutStartSec=30min\n')
+    (UNITS / "odsync@.timer").write_text(
+        "[Unit]\nDescription=odsync: hourly sync of entry %i\n\n[Timer]\nOnCalendar=hourly\nPersistent=true\n"
+        "RandomizedDelaySec=2min\n\n[Install]\nWantedBy=timers.target\n")
+    systemctl("daemon-reload")
 
 
-def timer(enable):
+def service(entry, enable):
+    """Turn the hourly service of one entry on or off."""
     if enable:
-        UNITS.mkdir(parents=True, exist_ok=True)
-        script = Path(__file__).resolve()
-        (UNITS / "odsync.service").write_text(
-            "[Unit]\nDescription=odsync: sync OneDrive folders\n\n[Service]\nType=oneshot\n"
-            f'ExecStart="{sys.executable}" "{script}" sync\nTimeoutStartSec=30min\n')
-        (UNITS / "odsync.timer").write_text(
-            "[Unit]\nDescription=Hourly odsync\n\n[Timer]\nOnCalendar=hourly\nPersistent=true\n"
-            "RandomizedDelaySec=2min\n\n[Install]\nWantedBy=timers.target\n")
-        systemctl("daemon-reload")
-    r = systemctl("enable" if enable else "disable", "--now", "odsync.timer")
+        write_units()
+    r = systemctl("enable" if enable else "disable", "--now", f"odsync@{entry['id']}.timer")
     if r.returncode:
         raise Error(r.stderr.strip())
 
 
-def describe(i, p):
-    return f"{i + 1}. {p['name']} -> {p['dir']}"
+def service_state(entry):
+    if systemctl("is-enabled", f"odsync@{entry['id']}.timer").returncode:
+        return "off"
+    failed = systemctl("is-failed", f"odsync@{entry['id']}.service").returncode == 0
+    return "on, last run failed" if failed else "on"
+
+
+def describe(i, p, state):
+    return f"{i + 1}. [{state}] {p['name']} -> {', '.join(p['dirs'])}"
 
 
 # --- TUI -------------------------------------------------------------------
@@ -403,9 +524,22 @@ def tui():
             pass
         screen.refresh()
 
+    def ask_dirs():
+        dirs = []
+        while d := input("Local directory (empty line to finish): ").strip():
+            dirs.append(d)
+        return dirs
+
     def ask_add():
         url = input("OneDrive folder URL: ")
-        print("added", add(url, input("Local directory: ")))
+        print("added", add(url, ask_dirs()))
+
+    def ask_edit(index):
+        print("Current directories:", *load(PAIRS, [])[index]["dirs"], sep="\n  ")
+        print("Type the full new list.")
+        if dirs := ask_dirs():
+            set_dirs(index, dirs)
+            print("saved")
 
     def run(screen):
         curses.curs_set(0)
@@ -421,19 +555,20 @@ def tui():
         while True:
             pairs = load(PAIRS, [])
             sel = max(0, min(sel, len(pairs) - 1))
+            states = [service_state(p) for p in pairs]
             screen.erase()
             h, w = screen.getmaxyx()
             def line(y, text, attr=0):
                 if 0 <= y < h - 1:
                     screen.addnstr(y, 0, text, w - 1, attr)
-            line(0, f"odsync   hourly: {'ON' if timer_on() else 'off'}", curses.A_BOLD)
+            line(0, "odsync   [on/off] = hourly service", curses.A_BOLD)
             line(1, "login: " + (", ".join(f"{n} {st}" for n, st in state) or "not signed in"))
             top = max(0, sel - (h - 5))
             for row, i in enumerate(range(top, min(len(pairs), top + h - 4))):
-                line(2 + row, describe(i, pairs[i]), curses.A_REVERSE if i == sel else 0)
+                line(2 + row, describe(i, pairs[i], states[i]), curses.A_REVERSE if i == sel else 0)
             if not pairs:
                 line(2, "No folders yet. Press a to add one.")
-            line(h - 2, "a add  d remove  s sync  S sync all  n dry run  t hourly  l sign in  q quit")
+            line(h - 2, "a add  e dirs  d remove  t service on/off  s sync  S all  n dry  l sign in  q quit")
             k = screen.getch()
             if k == ord("q"):
                 return
@@ -457,8 +592,10 @@ def tui():
                 name = next((n for n, st in state if st == "expired"), "odsync")
                 outside(screen, lambda: login_cli(name))
                 state = auth_status()
-            elif k == ord("t"):
-                outside(screen, lambda: timer(not timer_on()))
+            elif k == ord("e") and pairs:
+                outside(screen, lambda: ask_edit(sel))
+            elif k == ord("t") and pairs:
+                outside(screen, lambda: service(pairs[sel], states[sel] == "off"))
 
     curses.wrapper(run)
 
@@ -467,7 +604,7 @@ def tui():
 
 def gui():
     from PyQt6.QtCore import QObject, pyqtSignal
-    from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+    from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                  QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
                                  QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -476,6 +613,8 @@ def gui():
         done = pyqtSignal()
         auth = pyqtSignal(list)
 
+    global GUI
+    GUI = True
     app = QApplication(sys.argv[:1])
     app.setDesktopFileName("odsync")
     win, bus = QWidget(), Bus()
@@ -483,26 +622,28 @@ def gui():
     win.resize(820, 520)
     url, folder = QLineEdit(), QLineEdit()
     url.setPlaceholderText("Paste OneDrive / SharePoint folder URL")
-    folder.setPlaceholderText("Local directory")
-    table = QTableWidget(0, 3)
-    table.setHorizontalHeaderLabels(["Folder", "Local directory", "URL"])
+    folder.setPlaceholderText("Local directories, separated by ;")
+    table = QTableWidget(0, 4)
+    table.setHorizontalHeaderLabels(["Folder", "Hourly service", "Local directories", "URL"])
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
     table.horizontalHeader().setStretchLastSection(True)
     table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     logbox = QPlainTextEdit(readOnly=True)
-    hourly = QCheckBox("Sync every hour in the background")
-    hourly.setChecked(timer_on())
-    buttons = {t: QPushButton(t) for t in ("Browse…", "Add", "Remove", "Sync selected", "Sync all")}
+    buttons = {t: QPushButton(t) for t in ("Browse…", "Add", "Remove", "Directories…", "Enable service", "Disable service", "Sync selected", "Sync all")}
 
     def refresh():
         pairs = load(PAIRS, [])
         table.setRowCount(len(pairs))
         for r, p in enumerate(pairs):
-            for c, key in enumerate(("name", "dir", "url")):
-                table.setItem(r, c, QTableWidgetItem(p[key]))
+            for c, text in enumerate((p["name"], service_state(p), "; ".join(p["dirs"]), p["url"])):
+                table.setItem(r, c, QTableWidgetItem(text))
         table.resizeColumnToContents(0)
-        table.setColumnWidth(1, 360)
+        table.resizeColumnToContents(1)
+        table.setColumnWidth(2, 340)
+
+    def selected():
+        return sorted({i.row() for i in table.selectedIndexes()})
 
     def busy(on):
         for b in buttons.values():
@@ -521,42 +662,53 @@ def gui():
 
     def on_add():
         u, d = url.text(), folder.text()
-        background(lambda: bus.log.emit(f"added {add(u, d)}"))
+        background(lambda: bus.log.emit(f"added {add(u, d.split(';'))}"))
 
     def on_remove():
-        rows = sorted({i.row() for i in table.selectedIndexes()}, reverse=True)
+        rows = selected()[::-1]
         if rows and QMessageBox.question(win, "Remove", f"Remove {len(rows)} from the list? Local files are kept.") \
                 == QMessageBox.StandardButton.Yes:
-            for r in rows:
-                remove(r)
-            refresh()
+            background(lambda: [remove(r) for r in rows])
 
     def on_sync(everything):
         pairs = load(PAIRS, [])
         if not everything:
-            pairs = [pairs[r] for r in sorted({i.row() for i in table.selectedIndexes()})]
+            pairs = [pairs[r] for r in selected()]
         background(lambda: sync(pairs, log=bus.log.emit))
 
-    def on_hourly(on):
-        try:
-            timer(on)
-        except (Error, OSError) as e:
-            logbox.appendPlainText(f"error: {e}")
+    def on_service(enable):
+        pairs = load(PAIRS, [])
+        chosen = [pairs[r] for r in selected()]
+        background(lambda: [service(p, enable) for p in chosen])
+
+    def on_dirs():
+        if not (rows := selected()):
+            return
+        text, ok = QInputDialog.getMultiLineText(win, "Local directories", "One per line:",
+                                                 "\n".join(load(PAIRS, [])[rows[0]]["dirs"]))
+        if ok:
+            background(lambda: set_dirs(rows[0], text.splitlines()))
 
     bus.log.connect(logbox.appendPlainText)
     bus.done.connect(lambda: (busy(False), refresh()))
-    buttons["Browse…"].clicked.connect(lambda: folder.setText(
-        QFileDialog.getExistingDirectory(win, "Local directory", str(HOME)) or folder.text()))
+    def browse():
+        if picked := QFileDialog.getExistingDirectory(win, "Local directory", str(HOME)):
+            folder.setText("; ".join(filter(None, (folder.text(), picked))))
+
+    buttons["Browse…"].clicked.connect(browse)
     buttons["Add"].clicked.connect(on_add)
     buttons["Remove"].clicked.connect(on_remove)
     buttons["Sync selected"].clicked.connect(lambda: on_sync(False))
     buttons["Sync all"].clicked.connect(lambda: on_sync(True))
-    hourly.toggled.connect(on_hourly)
+    buttons["Directories…"].clicked.connect(on_dirs)
+    buttons["Enable service"].clicked.connect(lambda: on_service(True))
+    buttons["Disable service"].clicked.connect(lambda: on_service(False))
 
     layout = QVBoxLayout(win)
     layout.addWidget(url)
     for widgets in ((folder, buttons["Browse…"], buttons["Add"]), (table,),
-                    (buttons["Remove"], hourly, buttons["Sync selected"], buttons["Sync all"]), (logbox,)):
+                    (buttons["Remove"], buttons["Directories…"], buttons["Enable service"], buttons["Disable service"],
+                     buttons["Sync selected"], buttons["Sync all"]), (logbox,)):
         row = QHBoxLayout()
         for w in widgets:
             row.addWidget(w)
@@ -572,9 +724,10 @@ def gui():
         threading.Thread(target=lambda: bus.auth.emit(auth_status()), daemon=True).start()
 
     def relog(name):
+        app.clipboard().setText(login_url())
         webbrowser.open(login_url())
         address, ok = QInputDialog.getText(win, f"Sign in: {name}", f"{LOGIN_HELP}\n\n"
-                                           "No browser window? Run `odsync login` in a terminal.")
+                                           "No browser window? The link is on your clipboard.")
         if ok and address:
             try:
                 login_finish(name, address)
@@ -605,9 +758,9 @@ def gui():
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="odsync", description="One-way sync of OneDrive folders by URL.")
     sub = ap.add_subparsers(dest="cmd")
-    a = sub.add_parser("add", help="add a folder URL and a local directory")
+    a = sub.add_parser("add", help="add a folder URL with one or more local directories")
     a.add_argument("url")
-    a.add_argument("dir")
+    a.add_argument("dirs", nargs="+", metavar="dir")
     sub.add_parser("list", help="show configured folders")
     sub.add_parser("status", help="check sign-in, offer to sign in again")
     sub.add_parser("login", help="sign in").add_argument("name", nargs="?", default="odsync")
@@ -615,7 +768,13 @@ def main(argv=None):
     s = sub.add_parser("sync", help="sync all, or the given numbers")
     s.add_argument("numbers", type=int, nargs="*")
     s.add_argument("--dry-run", action="store_true")
-    sub.add_parser("timer", help="hourly background sync").add_argument("action", choices=["on", "off", "status"])
+    s.add_argument("--id", help=argparse.SUPPRESS)  # used by the service
+    d = sub.add_parser("dirs", help="replace the directories of an entry")
+    d.add_argument("number", type=int)
+    d.add_argument("dirs", nargs="+", metavar="dir")
+    for action in ("enable", "disable"):
+        sub.add_parser(action, help=f"{action} the hourly service of entries").add_argument(
+            "numbers", nargs="+", help="entry numbers, or 'all'")
     sub.add_parser("tui", help="terminal interface")
     sub.add_parser("gui", help="window")
     args = ap.parse_args(argv)
@@ -631,21 +790,31 @@ def main(argv=None):
                     raise Error("login name: letters, digits and dashes only")
                 login_cli(args.name)
             case "add":
-                print("added", add(args.url, args.dir))
+                print("added", add(args.url, args.dirs))
+            case "dirs":
+                set_dirs(args.number - 1, args.dirs)
             case "list":
                 for i, p in enumerate(pairs):
-                    print(describe(i, p))
+                    print(describe(i, p, service_state(p)))
             case "remove":
                 print("removed", remove(args.number - 1)["name"])
             case "sync":
-                if any(not 0 < n <= len(pairs) for n in args.numbers):
-                    raise Error("no such entry, see `odsync list`")
-                chosen = [pairs[n - 1] for n in args.numbers] or pairs
+                chosen = [entry_at(pairs, n - 1) for n in args.numbers] or pairs
+                if args.id:
+                    chosen = [p for p in pairs if p["id"] == args.id]
+                    if not chosen:
+                        raise Error(f"no entry with id {args.id}")
                 return 0 if sync(chosen, args.dry_run) else 1
-            case "timer":
-                if args.action != "status":
-                    timer(args.action == "on")
-                print("hourly sync:", "on" if timer_on() else "off")
+            case "enable" | "disable":
+                if args.numbers == ["all"]:
+                    chosen = pairs
+                elif all(n.isdigit() for n in args.numbers):
+                    chosen = [entry_at(pairs, int(n) - 1) for n in args.numbers]
+                else:
+                    raise Error("give entry numbers, or 'all'")
+                for p in chosen:
+                    service(p, args.cmd == "enable")
+                    print(f"{p['name']}: {service_state(p)}")
             case "tui":
                 tui()
             case "gui":

@@ -51,4 +51,44 @@ except odsync.Error:
 else:
     raise AssertionError("accepted an address with no code")
 assert "Files.ReadWrite" not in odsync.login_url()
+# one URL, several directories, one service per entry
+odsync.PAIRS = odsync.STATE / "pairs.json"
+odsync.resolve = lambda url: ("tok", {"name": "f", "id": "r", "parentReference": {"driveId": "d"}})
+calls = []
+odsync.systemctl = lambda *a: (calls.append(a), type("R", (), {"returncode": 1 if a[0].startswith("is-") else 0})())[1]
+odsync.UNITS = odsync.STATE / "units"
+base = Path(tempfile.mkdtemp())
+odsync.add("https://h/a", [str(base / "1"), str(base / "2")])
+odsync.add("https://h/a", [str(base / "3")])
+entry, = odsync.load(odsync.PAIRS, [])
+assert len(entry["dirs"]) == 3
+try:
+    odsync.add("https://h/b", [str(base / "1")])
+except odsync.Error:
+    pass
+else:
+    raise AssertionError("shared a directory between entries")
+odsync.walk = lambda *a: [("n.txt", item("1", b"multi"))]
+assert odsync.sync([entry], log=lambda m: None)
+assert all((base / d / "n.txt").read_bytes() == b"multi" for d in "123")
+odsync.service(entry, True)
+assert calls[-1] == ("enable", "--now", f"odsync@{entry['id']}.timer")
+assert "sync --id %i" in (odsync.UNITS / "odsync@.service").read_text()
+# elevation: pick whatever this machine offers, never for system directories
+odsync.os.geteuid = lambda: 1000
+odsync.shutil.which = lambda t: t if t in ("pkexec", "sudo", "xterm") else None
+os.environ["WAYLAND_DISPLAY"] = "w"
+odsync.GUI = True
+ways = odsync.elevators(["true"])
+assert ways[0] == ["pkexec", "true"] and ways[-1][0] == "xterm", ways
+os.environ.pop("WAYLAND_DISPLAY")
+os.environ.pop("DISPLAY", None)
+assert all(w[0] not in ("pkexec", "xterm") for w in odsync.elevators(["true"]))
+if os.getuid():
+    try:
+        odsync.ensure_writable("/etc")
+    except odsync.Error:
+        pass
+    else:
+        raise AssertionError("granted /etc")
 print("ok")
