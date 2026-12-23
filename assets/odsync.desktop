@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=odsync
+Comment=Sync OneDrive folders into local directories
+Exec=odsync gui
+Icon=folder-sync
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=onedrive;sharepoint;sync;

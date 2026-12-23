@@ -5,6 +5,12 @@ CLI, terminal UI and window, several folders at once. One Python file. Linux.
 
 ## Install
 
+On Sunshine OS (from the `[sunshine]` repository, once published there):
+
+    sudo pacman -S odsync
+
+On Arch: download `PKGBUILD` and run `makepkg -si`. From source:
+
 Needs Python 3.11+. The window needs PyQt6; CLI and TUI need nothing else.
 
     git clone https://github.com/tak0dan/odsync && cd odsync
